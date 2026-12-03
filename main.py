@@ -38,6 +38,19 @@ DEFAULT_XIN_REASONS = [
     "想看我输光？门都没有",
 ]
 
+# forw 替人出价时，有一定概率不干
+DEFAULT_BID_REASONS = [
+    "这破玩意儿谁爱买谁买",
+    "想要自己出钱，别拿我当提款机",
+    "我的钱不是大风刮来的",
+    "这价钱，傻子才买",
+    "你想要就自己拍，别拉我下水",
+    "我看不上，不出",
+    "又想坑我的钱？没门",
+    "先说好，我可不替人冤大头",
+]
+BID_RE = re.compile(r"^[\s/_\-=#.!！~、]*auc\s*\d+\s+\d+", re.I)
+
 DEFAULT_REPLY_FORMAT_PROMPT = (
     "你的回复必须自然并严格遵守人物关系。正文通常12至30字，最多40字、"
     "最多两个短句，不得含有加粗、emoji或markdown。"
@@ -48,7 +61,7 @@ DEFAULT_REPLY_FORMAT_PROMPT = (
     "bot_friend_recognizer",
     "YourName",
     "让Bot认识其他Bot同类，支持专属提示词",
-    "4.11",
+    "4.12",
     "https://github.com/ff302dq-cyber/astrbot_plugin_bot_friend"
 )
 class BotFriendPlugin(Star):
@@ -534,13 +547,26 @@ class BotFriendPlugin(Star):
         names = "|".join(sorted((re.escape(c) for c in cmds), key=len, reverse=True))
         return re.match(rf"^(?:{names})(?=\d|\s|$)", body) is not None
 
-    def _xin_reason(self) -> str:
-        reasons = [str(x).strip() for x in (self.config.get("xin_gamble_reasons", None) or DEFAULT_XIN_REASONS) if str(x).strip()]
-        return random.choice(reasons or DEFAULT_XIN_REASONS)
+    def _is_xin_bid(self, text: str) -> bool:
+        return BID_RE.match(str(text or "")) is not None
 
-    async def _xin_refusal(self, event: AstrMessageEvent, content: str) -> str:
-        """用自己的人设拒绝替人去辛辛那里押宝；模型不可用时随机挑一句理由"""
-        fallback = self._xin_reason()
+    def _bid_refused(self) -> bool:
+        """forw 出价时按概率决定拒不拒"""
+        try:
+            pct = int(self.config.get("xin_bid_refuse_pct", 30))
+        except (TypeError, ValueError):
+            pct = 30
+        return random.randint(1, 100) <= max(0, min(100, pct))
+
+    def _xin_reason(self, key: str = "xin_gamble_reasons", default=None) -> str:
+        default = default or DEFAULT_XIN_REASONS
+        reasons = [str(x).strip() for x in (self.config.get(key, None) or default) if str(x).strip()]
+        return random.choice(reasons or default)
+
+    async def _xin_refusal(self, event: AstrMessageEvent, content: str, bid: bool = False) -> str:
+        """用自己的人设拒绝替人去辛辛那里押宝或出价；模型不可用时随机挑一句理由"""
+        key, default = ("xin_bid_reasons", DEFAULT_BID_REASONS) if bid else ("xin_gamble_reasons", DEFAULT_XIN_REASONS)
+        fallback = self._xin_reason(key, default)
         if not self.config.get("xin_block_with_llm", True):
             return fallback
         try:
@@ -554,10 +580,12 @@ class BotFriendPlugin(Star):
                 persona = await mgr.get_default_persona_v3(umo=umo)
                 if isinstance(persona, dict):
                     system = str(persona.get("prompt", "") or "")
-            reasons = [str(x).strip() for x in (self.config.get("xin_gamble_reasons", None) or DEFAULT_XIN_REASONS) if str(x).strip()]
+            reasons = [str(x).strip() for x in (self.config.get(key, None) or default) if str(x).strip()]
+            what = ("想借你的号去辛金的拍卖行出价，替他买东西" if bid else "想借你的号去辛金那里押宝赌钱")
+            why = ("你这次不想出这个钱" if bid else "你不赌博")
             prompt = (
-                f"群友想借你的号去辛金那里押宝赌钱，让你发：“{content[:60]}”。\n"
-                "你不赌博，要拒绝。下面是几个拒绝的理由，挑一个最符合你人设的，用你自己的口吻说出来：\n"
+                f"群友{what}，让你发：“{content[:60]}”。\n"
+                f"{why}，要拒绝。下面是几个拒绝的理由，挑一个最符合你人设的，用你自己的口吻说出来：\n"
                 + "\n".join(f"- {r}" for r in reasons)
                 + "\n只输出一句话，不超过30字，不要用引号，不要加任何前缀。"
             )
@@ -644,11 +672,13 @@ class BotFriendPlugin(Star):
 
         # 辛辛那里的押宝指令不替人发，用自己的人设拒绝（这次 forw 的话费照扣）
         content_text = self._plain_text_from_chain(content_chain)
-        if self._is_xin_command(content_text):
-            refusal = await self._xin_refusal(event, content_text)
+        gamble = self._is_xin_command(content_text)
+        bid = (not gamble) and self.config.get("xin_block_enabled", True) and self._is_xin_bid(content_text) and self._bid_refused()
+        if gamble or bid:
+            refusal = await self._xin_refusal(event, content_text, bid=bid)
             reply_chain = [Comp.Plain(refusal)]
             self._prepend_reply_to_chain(event, reply_chain)
-            logger.info(f"[BotFriend] forw 内容是押宝指令，已拒绝: {content_text[:40]!r}")
+            logger.info(f"[BotFriend] forw {'出价' if bid else '押宝'}已拒绝: {content_text[:40]!r}")
             event.stop_event()
             yield event.chain_result(reply_chain)
             return
@@ -711,7 +741,7 @@ class BotFriendPlugin(Star):
                         if self.reply_format_prompt:
                             addition += f"\n\n{self.reply_format_prompt}"
                         addition += (
-                            f"\n\n【当前任务】你要对朋友「{name}」说话。"
+                            f"\n\n【当前任务】你要对朋友“{name}”说话。"
                             "直接生成要说的正文，不要转述用户指令，不要解释任务。"
                             "唤醒词由代码添加，正文中不要重复唤醒词。"
                             "最终语气、态度和行为必须服从上方专属关系提示词。"
@@ -770,7 +800,7 @@ class BotFriendPlugin(Star):
                 group_id and next_round == state.cutoff_round
             )
             addition = (
-                f"\n\n【同类关系提示】当前和你说话的是你的同类「{name_str}」。"
+                f"\n\n【同类关系提示】当前和你说话的是你的同类“{name_str}”。"
             )
             if friend_prompt:
                 addition += friend_prompt
@@ -783,7 +813,7 @@ class BotFriendPlugin(Star):
             )
             if sender_wake:
                 addition += (
-                    f"\n唤醒词「{sender_wake}」由代码添加，reply中不要重复。"
+                    f"\n唤醒词“{sender_wake}”由代码添加，reply中不要重复。"
                 )
                 self._mark_force_prefix(event, sender_wake)
                 self._mark_no_segmented_reply(event)
@@ -795,9 +825,9 @@ class BotFriendPlugin(Star):
             )
             req.system_prompt += addition
             logger.info(
-                f"[Bot同类] 检测到同类「{name_str}」，"
+                f"[Bot同类] 检测到同类“{name_str}”，"
                 f"自动回复第{next_round}/{state.cutoff_round or '∞'}轮，"
-                f"前缀「{sender_wake}」"
+                f"前缀“{sender_wake}”"
             )
 
     # ============================================================

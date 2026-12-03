@@ -37,7 +37,7 @@ def test_normal_forw_still_works():
     assert _texts(p, "/forw老辛 你今天真好看") == ["_你今天真好看"]
     assert _texts(p, "/forw老辛 auction是什么意思") == ["_auction是什么意思"]
     assert _texts(p, "/forw老辛 biubiu") == ["_biubiu"]
-    assert _texts(p, "/forw老辛 auc001 9999") == ["_auc001 9999"]
+    assert _texts(_plugin(xin_bid_refuse_pct=0), "/forw老辛 auc001 9999") == ["_auc001 9999"]
     assert _texts(p, "/forw老辛 hb 1000 5 我是小猪") == ["_hb 1000 5 我是小猪"]
     assert _texts(p, "/forw老辛 qiu 给点生活费") == ["_qiu 给点生活费"]
 
@@ -53,3 +53,15 @@ def test_outgoing_guard():
     ev = types.SimpleNamespace(get_result=lambda: result)
     assert p._block_outgoing_xin(ev) is True
     assert not result.chain[-1].text.startswith("_")
+
+
+def test_bid_refuse_pct():
+    always = _plugin(xin_bid_refuse_pct=100)
+    out = _texts(always, "/forw老辛 auc001 9999")
+    assert len(out) == 1 and not out[0].startswith("_")
+    never = _plugin(xin_bid_refuse_pct=0)
+    assert _texts(never, "/forw老辛 auc001 9999") == ["_auc001 9999"]
+    assert _texts(never, "/forw老辛 auc 001 9999") == ["_auc 001 9999"]
+    # 不是出价的拍卖行指令不受概率影响
+    assert _texts(always, "/forw老辛 auc 我的旧鼠标") == ["_auc 我的旧鼠标"]
+    assert _texts(always, "/forw老辛 slot 100")[0] != "_slot 100"
