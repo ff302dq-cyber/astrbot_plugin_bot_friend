@@ -35,6 +35,42 @@
     "default": 4,
     "hint": "最多等这么久。每次在上下限之间随机取一个时间。上下限都填 0 为立即发送，两个填一样就是固定延迟。"
   },
+  "xin_block_enabled": {
+    "description": "不上辛辛的赌桌",
+    "type": "bool",
+    "hint": "有人用 forw 让我去辛辛那里押宝（比点、老虎机），一律拒绝。拍卖、红包、冠名、转账这些照常帮忙发",
+    "default": true
+  },
+  "xin_gamble_commands": {
+    "description": "押宝指令",
+    "type": "list",
+    "hint": "forw 内容以这些指令开头就拒绝，不用写唤醒词",
+    "default": [
+      "bi",
+      "slot"
+    ]
+  },
+  "xin_gamble_reasons": {
+    "description": "拒绝押宝的理由",
+    "type": "list",
+    "hint": "模型从里面挑一个按人设说出来；模型用不了时随机挑一句原样发",
+    "default": [
+      "我不赌，老辛的赌桌我不上",
+      "十赌九输，我才不当那个输的",
+      "辛金开的局，庄家稳赢，我又不傻",
+      "要押你自己押，别拿我的钱去赌",
+      "我的钱要留着买正经东西",
+      "赌博伤身，这个我真不碰",
+      "不赌，不赌，坚决不赌",
+      "想看我输光？门都没有"
+    ]
+  },
+  "xin_block_with_llm": {
+    "description": "拒绝时用人设说",
+    "type": "bool",
+    "hint": "关掉就直接随机发一句理由。开着也不额外扣话费，算在这次 forw 里",
+    "default": true
+  },
   "bot_friend_1": {
     "description": "Bot同类 ①",
     "type": "object",

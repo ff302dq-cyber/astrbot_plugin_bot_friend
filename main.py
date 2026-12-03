@@ -25,6 +25,19 @@ from .dialogue_director import (
     parse_directed_output,
 )
 
+# 辛辛拍卖行的押宝指令：同类 bot 不上赌桌（拍卖、红包、冠名、转账都照常参与）
+DEFAULT_XIN_COMMANDS = ["bi", "slot"]
+DEFAULT_XIN_REASONS = [
+    "我不赌，老辛的赌桌我不上",
+    "十赌九输，我才不当那个输的",
+    "辛金开的局，庄家稳赢，我又不傻",
+    "要押你自己押，别拿我的钱去赌",
+    "我的钱要留着买正经东西",
+    "赌博伤身，这个我真不碰",
+    "不赌，不赌，坚决不赌",
+    "想看我输光？门都没有",
+]
+
 DEFAULT_REPLY_FORMAT_PROMPT = (
     "你的回复必须自然并严格遵守人物关系。正文通常12至30字，最多40字、"
     "最多两个短句，不得含有加粗、emoji或markdown。"
@@ -35,7 +48,7 @@ DEFAULT_REPLY_FORMAT_PROMPT = (
     "bot_friend_recognizer",
     "YourName",
     "让Bot认识其他Bot同类，支持专属提示词",
-    "4.9",
+    "4.11",
     "https://github.com/ff302dq-cyber/astrbot_plugin_bot_friend"
 )
 class BotFriendPlugin(Star):
@@ -501,6 +514,76 @@ class BotFriendPlugin(Star):
         return changed
 
     # ============================================================
+    #  辛辛拍卖行：同类 bot 不押宝
+    # ============================================================
+
+    def _xin_commands(self) -> list[str]:
+        value = self.config.get("xin_gamble_commands", None)
+        if value is None:
+            value = DEFAULT_XIN_COMMANDS
+        return [str(x).strip().lower() for x in value if str(x).strip()]
+
+    def _is_xin_command(self, text: str) -> bool:
+        """内容是不是辛辛拍卖行的押宝指令（bi 500、slot 100）"""
+        if not self.config.get("xin_block_enabled", True):
+            return False
+        cmds = self._xin_commands()
+        if not cmds:
+            return False
+        body = re.sub(r"^[\s/_\-=#.!！~、]+", "", str(text or "")).lower()
+        names = "|".join(sorted((re.escape(c) for c in cmds), key=len, reverse=True))
+        return re.match(rf"^(?:{names})(?=\d|\s|$)", body) is not None
+
+    def _xin_reason(self) -> str:
+        reasons = [str(x).strip() for x in (self.config.get("xin_gamble_reasons", None) or DEFAULT_XIN_REASONS) if str(x).strip()]
+        return random.choice(reasons or DEFAULT_XIN_REASONS)
+
+    async def _xin_refusal(self, event: AstrMessageEvent, content: str) -> str:
+        """用自己的人设拒绝替人去辛辛那里押宝；模型不可用时随机挑一句理由"""
+        fallback = self._xin_reason()
+        if not self.config.get("xin_block_with_llm", True):
+            return fallback
+        try:
+            umo = event.unified_msg_origin
+            pid = await self.context.get_current_chat_provider_id(umo=umo)
+            if not pid:
+                return fallback
+            system = ""
+            mgr = getattr(self.context, "persona_manager", None)
+            if mgr:
+                persona = await mgr.get_default_persona_v3(umo=umo)
+                if isinstance(persona, dict):
+                    system = str(persona.get("prompt", "") or "")
+            reasons = [str(x).strip() for x in (self.config.get("xin_gamble_reasons", None) or DEFAULT_XIN_REASONS) if str(x).strip()]
+            prompt = (
+                f"群友想借你的号去辛金那里押宝赌钱，让你发：“{content[:60]}”。\n"
+                "你不赌博，要拒绝。下面是几个拒绝的理由，挑一个最符合你人设的，用你自己的口吻说出来：\n"
+                + "\n".join(f"- {r}" for r in reasons)
+                + "\n只输出一句话，不超过30字，不要用引号，不要加任何前缀。"
+            )
+            resp = await self.context.llm_generate(chat_provider_id=pid, prompt=prompt, system_prompt=system)
+            text = str(getattr(resp, "completion_text", "") or "").strip().strip("“”\"'")
+            return text[:60] or fallback
+        except Exception as exc:  # noqa: BLE001 - 模型出错就用现成理由
+            logger.debug(f"[BotFriend] 拒绝押宝时调用模型失败: {exc}")
+            return fallback
+
+    def _block_outgoing_xin(self, event: AstrMessageEvent) -> bool:
+        """兜底：tell 或自动对话里要是发出了“唤醒词+押宝指令”，换成一句拒绝"""
+        result = event.get_result()
+        if not result or not result.chain:
+            return False
+        text = self._plain_text_from_chain(result.chain).strip()
+        prefixes = sorted({str(b.get("wake_prefix", "")) for b in self.bot_friends if b.get("wake_prefix")}, key=len, reverse=True)
+        for prefix in prefixes:
+            if text.startswith(prefix) and self._is_xin_command(text[len(prefix):]):
+                keep = [c for c in result.chain if isinstance(c, Comp.Reply)]
+                result.chain[:] = keep + [Comp.Plain(self._xin_reason())]
+                logger.info("[BotFriend] 拦下一条要发给辛辛的押宝指令")
+                return True
+        return False
+
+    # ============================================================
     #  功能1 & 2: tell/forw 命令处理 + 自动识别bot同类
     # ============================================================
 
@@ -558,6 +641,17 @@ class BotFriendPlugin(Star):
                     await _notify(event, _info)
                 return
         # ===== ledger patch end =====
+
+        # 辛辛那里的押宝指令不替人发，用自己的人设拒绝（这次 forw 的话费照扣）
+        content_text = self._plain_text_from_chain(content_chain)
+        if self._is_xin_command(content_text):
+            refusal = await self._xin_refusal(event, content_text)
+            reply_chain = [Comp.Plain(refusal)]
+            self._prepend_reply_to_chain(event, reply_chain)
+            logger.info(f"[BotFriend] forw 内容是押宝指令，已拒绝: {content_text[:40]!r}")
+            event.stop_event()
+            yield event.chain_result(reply_chain)
+            return
 
         group_id = event.message_obj.group_id
         state_key = self._conversation_key(group_id, target_qq)
@@ -712,6 +806,14 @@ class BotFriendPlugin(Star):
 
     @filter.on_decorating_result()
     async def on_decorating_result(self, event: AstrMessageEvent):
+        """检查是否需要截断对话、处理轮数限制，最后拦一遍发给辛辛的押宝指令"""
+        await self._decorate_inner(event)
+        try:
+            self._block_outgoing_xin(event)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"[BotFriend] 检查押宝指令失败: {exc}")
+
+    async def _decorate_inner(self, event: AstrMessageEvent):
         """
         检查是否需要截断对话，并处理轮数限制
         """
